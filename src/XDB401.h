@@ -11,6 +11,8 @@
 #define XDB401_SCL_PIN 9
 #endif
 
+constexpr float XDB401_TEMPERATURE_OFFSET_C = 8.7f;
+
 class XDB401 {
 public:
   struct Measurement {

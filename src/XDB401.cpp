@@ -1,5 +1,6 @@
 #include "XDB401.h"
 
+#include <Arduino.h>
 #include <Wire.h>
 
 namespace {
@@ -36,7 +37,7 @@ XDB401::ReadResult XDB401::read(Measurement &measurement) {
   if (temperatureRaw >= 0x8000) temperatureRaw -= 0x10000;
 
   measurement.pressureKpa = pressureRaw * (FULL_SCALE_KPA / 8388608.0f);
-  measurement.temperatureC = temperatureRaw / 256.0f;
+  measurement.temperatureC = temperatureRaw / 256.0f + XDB401_TEMPERATURE_OFFSET_C;
   return ReadResult::Ok;
 }
 

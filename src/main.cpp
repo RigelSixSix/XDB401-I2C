@@ -3,6 +3,8 @@ DG November 2026
 Simple sketch to inteface the XDB401 Pressure/Temperature transducer via I2C
 
 */
+#include <Arduino.h>
+
 #include "XDB401.h"
 
 XDB401 sensor;
