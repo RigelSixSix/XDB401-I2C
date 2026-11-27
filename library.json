@@ -1,0 +1,14 @@
+{
+  "name": "XDB401",
+  "version": "1.0.0",
+  "description": "ESP32 Arduino I2C driver for the XDB401 pressure and temperature sensor",
+  "authors": [
+    {
+      "name": "Don Gibson",
+      "maintainer": true
+    }
+  ],
+  "license": "MIT",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}
