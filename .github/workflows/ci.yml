@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host tests
+        run: |
+          mkdir -p .pio/tests
+          c++ -std=c++11 -Wall -Wextra -Werror -I test/native \
+            src/XDB401.cpp test/native/test_xdb401.cpp -o .pio/tests/xdb401-test
+          .pio/tests/xdb401-test
+          c++ -std=c++11 -Wall -Wextra -Werror -I test/example -I src \
+            test/example/test_example.cpp -o .pio/tests/example-monitor-test
+          .pio/tests/example-monitor-test
+          c++ -std=c++11 -Wall -Wextra -Werror -DXDB401_EXAMPLE_PLOTTER=1 \
+            -I test/example -I src test/example/test_example.cpp -o .pio/tests/example-plotter-test
+          .pio/tests/example-plotter-test
+          c++ -std=c++11 -Wall -Wextra -Werror -DXDB401_EXAMPLE_PLOTTER=1 \
+            -DXDB401_PLOT_TEMPERATURE=0 -I test/example -I src \
+            test/example/test_example.cpp -o .pio/tests/example-plotter-pressure-test
+          .pio/tests/example-plotter-pressure-test
+
+  arduino:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.6.0"
+      - name: Install ESP32 core
+        run: |
+          arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core install esp32:esp32@3.3.12 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - name: Compile example
+        run: arduino-cli compile --fqbn esp32:esp32:esp32s3 --library "$GITHUB_WORKSPACE" examples/basic
+
+  arduino-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/arduino-lint-action@v3
+        with:
+          library-manager: submit

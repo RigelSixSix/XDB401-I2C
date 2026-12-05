@@ -16,7 +16,7 @@
 
 #include <stdint.h>
 
-// Set these pins here, or define them for the whole build with compiler flags.
+// Set I2C pins here
 #ifndef XDB401_SDA_PIN
 #define XDB401_SDA_PIN 8
 #endif
@@ -25,20 +25,24 @@
 #define XDB401_SCL_PIN 9
 #endif
 
-// This offset was measured for one sensor; calibrate it for your own device.
+// Default correction was measured for one sensor, not the whole product line, so adjust as needed
 constexpr float XDB401_TEMPERATURE_OFFSET_C = 8.7f;
 
 // ESP32 Arduino driver for an XDB401 I2C pressure/temperature sensor.
 class XDB401 {
 public:
+  // Maximum window size limits memory use to 400 bytes per sensor.
+  static constexpr unsigned int MAX_PRESSURE_WINDOW_SIZE = 100;
+
   // Values are meaningful only after read() returns Ok.
   struct Measurement {
-    float pressureKpa;
+    float pressureKpa;     // Filtered, zero-adjusted pressure, with deadband.
     float temperatureC;
+    float pressureRawKpa;  // Latest zero-adjusted sample, without filtering or deadband.
   };
 
   enum class ReadResult {
-    Ok,                       // Both values are ready.
+    Ok,                       // All measurement values are ready.
     Zeroing,                  // More successful readings are needed to set zero.
     CommandNotAcknowledged,   // The measurement command was not acknowledged.
     RegisterReadFailed        // A data register could not be read.
@@ -49,26 +53,53 @@ public:
   // first 10 successful reads after each call.
   bool begin();
 
+  // Set the sensor full scale in kPa and temperature correction in Celsius.
+  // The full scale must be positive and small enough for weighted sums;
+  // both values must be finite. Defaults are 200 kPa and 8.7 C. On success,
+  // restarts zero calibration; invalid settings leave the state unchanged.
+  bool configureSensor(float fullScaleKpa, float temperatureOffsetC);
+
+  // Set the per-sensor averaging window and hysteresis thresholds in kPa.
+  // Window: 1..100 samples. Thresholds must be finite and nonnegative, with
+  // returnToZeroKpa <= leaveZeroKpa. On success, restarts zero calibration;
+  // on invalid input, returns false and leaves the sensor state unchanged.
+  bool configureFilter(unsigned int windowSize, float leaveZeroKpa,
+                       float returnToZeroKpa);
+
+  // Restart pressure zeroing without reinitializing I2C. This returns
+  // immediately; the next 10 successful reads establish the new zero.
+  // Keep the sensor at ambient pressure during those reads.
+  void zero();
+
   // Start one measurement, wait 50 ms, and read pressure and temperature.
-  // Ok returns pressure averaged over 10 readings, with newer readings
-  // weighted most, minus the startup zero. Values within +/-0.05 kPa of zero
-  // are reported as zero. Zeroing means more successful reads are needed;
-  // on any result other than Ok, measurement is left unchanged.
+  // On Ok, pressureKpa is the weighted, zero-adjusted pressure with a
+  // hysteresis around zero (defaults: leave above +/-0.10 kPa, return within
+  // +/-0.05 kPa). pressureRawKpa is the latest zero-adjusted sample.
+  // Zeroing means more successful reads are needed; on any result other than
+  // Ok, measurement is left unchanged.
   ReadResult read(Measurement &measurement);
 
 private:
-  static constexpr uint8_t PRESSURE_WINDOW_SIZE = 10;
+  static constexpr uint8_t ZERO_SAMPLE_COUNT = 10;
 
   // Read one byte using a register-address write followed by a separate read.
   bool readRegister(uint8_t reg, uint8_t &value);
   // Store one sample and calculate the linearly weighted moving average.
   float filteredPressure(float pressureKpa);
 
-  float pressureReadings[PRESSURE_WINDOW_SIZE] = {};
+  float pressureReadings[MAX_PRESSURE_WINDOW_SIZE] = {};
+  unsigned int pressureWindowSize = 10;
   uint8_t pressureNext = 0;
   uint8_t pressureCount = 0;
+  uint8_t zeroSampleCount = 0;
+  float zeroWeightedSum = 0.0f;
   float pressureZeroKpa = 0.0f;
+  float sensorFullScaleKpa = 200.0f;
+  float sensorTemperatureOffsetC = XDB401_TEMPERATURE_OFFSET_C;
+  float leaveZeroThresholdKpa = 0.10f;
+  float returnZeroThresholdKpa = 0.05f;
   bool pressureZeroSet = false;
+  bool pressureIsZero = true;
 };
 
 #endif

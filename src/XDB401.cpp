@@ -15,23 +15,58 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <cmath>
+#include <limits>
 
 namespace {
 constexpr uint8_t SENSOR_ADDR = 0x7F;
-// Match this full scale to the sensor's pressure range: 0.2 MPa = 200 kPa.
-constexpr float FULL_SCALE_KPA = 200.0f;
-// A deadband suppresses small changes around zero, including real pressure.
-constexpr float PRESSURE_ZERO_DEADBAND_KPA = 0.05f;
+}
+
+bool XDB401::configureSensor(float fullScaleKpa, float temperatureOffsetC) {
+  const float maxWeightSum =
+      MAX_PRESSURE_WINDOW_SIZE * (MAX_PRESSURE_WINDOW_SIZE + 1) / 2;
+  if (!std::isfinite(fullScaleKpa) || fullScaleKpa <= 0.0f ||
+      fullScaleKpa > std::numeric_limits<float>::max() / (2 * maxWeightSum) ||
+      !std::isfinite(temperatureOffsetC)) {
+    return false;
+  }
+  sensorFullScaleKpa = fullScaleKpa;
+  sensorTemperatureOffsetC = temperatureOffsetC;
+  zero();
+  return true;
+}
+
+bool XDB401::configureFilter(unsigned int windowSize, float leaveZeroKpa,
+                             float returnToZeroKpa) {
+  if (windowSize == 0 || windowSize > MAX_PRESSURE_WINDOW_SIZE ||
+      !std::isfinite(leaveZeroKpa) || !std::isfinite(returnToZeroKpa) ||
+      leaveZeroKpa < 0.0f || returnToZeroKpa < 0.0f ||
+      returnToZeroKpa > leaveZeroKpa) {
+    return false;
+  }
+  pressureWindowSize = windowSize;
+  leaveZeroThresholdKpa = leaveZeroKpa;
+  returnZeroThresholdKpa = returnToZeroKpa;
+  zero();
+  return true;
 }
 
 // Initialize the bus and discard any zero and filter history from earlier use.
 bool XDB401::begin() {
   if (!Wire.begin(XDB401_SDA_PIN, XDB401_SCL_PIN, 100000)) return false;
+  zero();
+  return true;
+}
+
+// Discard the old reference and filter history; read() collects the new zero.
+void XDB401::zero() {
   pressureNext = 0;
   pressureCount = 0;
+  zeroSampleCount = 0;
+  zeroWeightedSum = 0.0f;
   pressureZeroKpa = 0.0f;
   pressureZeroSet = false;
-  return true;
+  pressureIsZero = true;
 }
 
 // Read one sensor conversion. Failed transactions do not enter the filter or
@@ -56,7 +91,7 @@ XDB401::ReadResult XDB401::read(Measurement &measurement) {
   }
 
   // Assemble the signed 24-bit pressure and signed 16-bit temperature values.
-  // Sign extension is done explicitly after assembly, before scaling.
+  // Sign extension is done explicitly after asssembly, before scaling.
   int32_t pressureRaw = (int32_t(data[0]) << 16) |
                         (int32_t(data[1]) << 8) | data[2];
   int32_t temperatureRaw = (int32_t(data[3]) << 8) | data[4];
@@ -65,41 +100,46 @@ XDB401::ReadResult XDB401::read(Measurement &measurement) {
   if (temperatureRaw >= 0x8000) temperatureRaw -= 0x10000;
 
   // Pressure is scaled by the configured full scale; temperature uses
-  // 1/256 C per count, plus the sensor-specific correction in XDB401.h.
-  float pressureKpa = filteredPressure(pressureRaw * (FULL_SCALE_KPA / 8388608.0f));
-  if (pressureCount < PRESSURE_WINDOW_SIZE) return ReadResult::Zeroing;
-  // The first complete window defines ambient pressure as zero. The sensor
-  // must be unpressurized during these initial successful readings.
+  // 1/256 C per count, plus the sensor-specific correction.
+  const float sampleKpa = (pressureRaw / 8388608.0f) * sensorFullScaleKpa;
+  float pressureKpa = filteredPressure(sampleKpa);
   if (!pressureZeroSet) {
-    pressureZeroKpa = pressureKpa;
+    ++zeroSampleCount;
+    zeroWeightedSum += sampleKpa * zeroSampleCount;
+    if (zeroSampleCount < ZERO_SAMPLE_COUNT) return ReadResult::Zeroing;
+    // Calibration always uses ten samples, regardless of filter window size.
+    pressureZeroKpa = zeroWeightedSum / (ZERO_SAMPLE_COUNT * (ZERO_SAMPLE_COUNT + 1) / 2);
     pressureZeroSet = true;
   }
   pressureKpa -= pressureZeroKpa;
-  if (pressureKpa >= -PRESSURE_ZERO_DEADBAND_KPA &&
-      pressureKpa <= PRESSURE_ZERO_DEADBAND_KPA) {
+  const float zeroThreshold = pressureIsZero ? leaveZeroThresholdKpa
+                                              : returnZeroThresholdKpa;
+  pressureIsZero = pressureKpa >= -zeroThreshold && pressureKpa <= zeroThreshold;
+  if (pressureIsZero) {
     pressureKpa = 0.0f;
   }
   measurement.pressureKpa = pressureKpa;
-  measurement.temperatureC = temperatureRaw / 256.0f + XDB401_TEMPERATURE_OFFSET_C;
+  measurement.pressureRawKpa = sampleKpa - pressureZeroKpa;
+  measurement.temperatureC = temperatureRaw / 256.0f + sensorTemperatureOffsetC;
   return ReadResult::Ok;
 }
 
-// Use a circular buffer so no samples need to be shifted. The oldest sample
+// I use a circular buffer, so no samples need to be shifted. The oldest sample
 // has weight 1 and the newest has weight N, where N is the number of samples.
 float XDB401::filteredPressure(float pressureKpa) {
   pressureReadings[pressureNext] = pressureKpa;
-  pressureNext = (pressureNext + 1) % PRESSURE_WINDOW_SIZE;
-  if (pressureCount < PRESSURE_WINDOW_SIZE) ++pressureCount;
+  pressureNext = (pressureNext + 1) % pressureWindowSize;
+  if (pressureCount < pressureWindowSize) ++pressureCount;
 
   float weightedSum = 0.0f;
   for (uint8_t i = 0; i < pressureCount; ++i) {
-    uint8_t index = (pressureNext + PRESSURE_WINDOW_SIZE - 1 - i) % PRESSURE_WINDOW_SIZE;
+    uint8_t index = (pressureNext + pressureWindowSize - 1 - i) % pressureWindowSize;
     weightedSum += pressureReadings[index] * (pressureCount - i);
   }
   return weightedSum / (pressureCount * (pressureCount + 1) / 2);
 }
 
-// Select a register, end that transaction, then request its byte. Check both
+// Now select a register, end that transaction, then request its byte. Check both
 // transactions so callers can distinguish a failed read from valid zero data.
 bool XDB401::readRegister(uint8_t reg, uint8_t &value) {
   Wire.beginTransmission(SENSOR_ADDR);
